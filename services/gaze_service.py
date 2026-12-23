@@ -16,13 +16,17 @@ The browser turns the raw ratios into a screen position using each player's
 calibration (see /gaze/calibrate).
 """
 import logging
+import math
+import sys
 import threading
 import time
+from collections import deque
+from pathlib import Path
+from statistics import median
+
+from services.frame_worker import FrameWorker
 
 logger = logging.getLogger(__name__)
-
-import sys
-from pathlib import Path
 
 # If GazeTracking wasn't pip-installed, look for the cloned folder next to this
 # project (e.g. C:\\Projects\\GazeTracking beside C:\\Projects\\HCI-project-).
@@ -40,9 +44,30 @@ except Exception as exc:  # library or dlib not installed
         f"({exc.__class__.__name__}: {exc})"
     )
 
-SMOOTHING = 0.35        # weight of each new reading (lower = steadier, slower)
+SMOOTHING = 0.5        # weight of each new reading (lower = steadier, slower)
 FACE_TIMEOUT = 1.0      # seconds without a reading before we say "no face"
 MAX_FPS = 15            # gaze doesn't need more than this
+
+
+class _GazeFilter:
+    """Reject single-frame pupil jumps without carrying an old fixation across a gap."""
+
+    def __init__(self):
+        self.samples = deque(maxlen=3)
+        self.last = None
+        self.h = self.v = None
+
+    def update(self, h, v, now):
+        if self.last is None or now - self.last > FACE_TIMEOUT:
+            self.samples.clear()
+            self.h, self.v = h, v
+        self.last = now
+        self.samples.append((h, v))
+        if len(self.samples) == 3:
+            h, v = map(median, zip(*self.samples))
+        self.h += (h - self.h) * SMOOTHING
+        self.v += (v - self.v) * SMOOTHING
+        return self.h, self.v
 
 
 class GazeService:
@@ -50,8 +75,7 @@ class GazeService:
         # tracker_factory lets tests use a fake tracker instead of GazeTracking
         self._factory = tracker_factory or GazeTracking
         self._lock = threading.Lock()
-        self._frame = None
-        self._thread = None
+        self._worker = FrameWorker("gaze-tracker", self._loop)
         self._state = {
             "available": self._factory is not None,
             "error": None if self._factory is not None else IMPORT_ERROR,
@@ -67,11 +91,10 @@ class GazeService:
     def submit(self, frame):
         if self._factory is None:
             return
-        with self._lock:
-            self._frame = frame          # only the newest frame is kept
-        if self._thread is None:
-            self._thread = threading.Thread(target=self._loop, name="gaze-tracker", daemon=True)
-            self._thread.start()
+        self._worker.submit(frame)
+
+    def close(self):
+        self._worker.close()
 
     # ---- background thread ----
     def _loop(self):
@@ -83,15 +106,10 @@ class GazeService:
                 self._state.update(available=False, error=f"GazeTracking failed to start: {exc}")
             return
 
+        smoother = _GazeFilter()
         h = v = None
         last = time.monotonic()
-        while True:
-            with self._lock:
-                frame, self._frame = self._frame, None
-            if frame is None:
-                time.sleep(0.01)
-                continue
-
+        for frame in self._worker.frames():
             try:
                 tracker.refresh(frame)
                 hr, vr = tracker.horizontal_ratio(), tracker.vertical_ratio()
@@ -101,13 +119,13 @@ class GazeService:
                 hr = vr = None
                 blinking = False
 
-            face = hr is not None and vr is not None
+            face = (hr is not None and vr is not None
+                    and math.isfinite(hr) and math.isfinite(vr))
+            now = time.monotonic()
             # Smooth the jumpy readings; ignore them while blinking (pupils unreliable).
             if face and not blinking:
-                h = hr if h is None else h + (hr - h) * SMOOTHING
-                v = vr if v is None else v + (vr - v) * SMOOTHING
+                h, v = smoother.update(hr, vr, now)
 
-            now = time.monotonic()
             fps = 1.0 / max(now - last, 1e-3)
             last = now
             with self._lock:
@@ -118,7 +136,7 @@ class GazeService:
                     v=round(v, 4) if (face and v is not None) else None,
                     fps=round(fps, 1),
                 )
-                if face:
+                if face and not blinking:
                     self._state["updated"] = time.time()
 
             # don't burn the CPU: cap the rate
@@ -132,7 +150,7 @@ class GazeService:
             state = dict(self._state)
         if time.time() - state["updated"] > FACE_TIMEOUT:
             state.update(face=False, h=None, v=None)
-        state["running"] = self._thread is not None and self._thread.is_alive()
+        state["running"] = self._worker.running()
         return state
 
 

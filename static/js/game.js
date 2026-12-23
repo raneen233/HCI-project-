@@ -29,8 +29,11 @@
   // The gesture controller can call: handStatus.set("hand") / ("lost") / ("mouse")
   const pill = document.getElementById("hand-status");
   const labels = { hand: "Hand detected", lost: "No hand detected", mouse: "Mouse mode" };
+  let lastState = null;
   window.handStatus = {
     set(state) {
+      if (state === lastState) return;
+      lastState = state;
       pill.classList.toggle("is-hand", state === "hand");
       pill.classList.toggle("is-lost", state === "lost");
       pill.querySelector("span").textContent = labels[state] || labels.mouse;

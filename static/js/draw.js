@@ -116,20 +116,30 @@
     drawSegment(current, prev, pt);
   }
   function endStroke() {
-    wrap.classList.remove("is-drawing");
     if (!current) return;
+    wrap.classList.remove("is-drawing");
     strokes.push(current);
     current = null;
     refreshButtons();
   }
 
   // Mouse / touch / pen
+  let drawingPointer = null;
   canvas.addEventListener("pointerdown", (e) => {
+    if (drawingPointer !== null || !canDraw()) return;
+    endStroke();
+    drawingPointer = e.pointerId;
     canvas.setPointerCapture(e.pointerId);
     startStroke(toPoint(e.clientX, e.clientY));
   });
-  canvas.addEventListener("pointermove", (e) => { if (current) extendStroke(toPoint(e.clientX, e.clientY)); });
-  ["pointerup", "pointercancel"].forEach((t) => canvas.addEventListener(t, endStroke));
+  canvas.addEventListener("pointermove", (e) => {
+    if (drawingPointer === e.pointerId) extendStroke(toPoint(e.clientX, e.clientY));
+  });
+  ["pointerup", "pointercancel", "lostpointercapture"].forEach((t) => canvas.addEventListener(t, (e) => {
+    if (drawingPointer !== e.pointerId) return;
+    drawingPointer = null;
+    endStroke();
+  }));
 
   // ---------------- toolbar ----------------
   function choose(group, btn) {
@@ -270,7 +280,10 @@
   // ---------------- hand-tracking hooks for the shared gesture controller ----------------
   const cursor = document.getElementById("hand-cursor");
   const camStatus = document.querySelectorAll("#cam-status");
+  let lastCamLabel = null;
   function setCamStatus(state, label) {
+    if (lastCamLabel === label) return;
+    lastCamLabel = label;
     camStatus.forEach((el) => {
       el.hidden = false;
       el.classList.toggle("is-hand", state === "hand");
@@ -282,7 +295,7 @@
   window.drawing = {
     // x, y: 0-1 position over the canvas. pinching: true while thumb + index touch.
     handState(gesture) {
-      endStroke();
+      if (drawingPointer === null) endStroke();
       cursor.hidden = true;
       if (gesture === "lost") {
         setCamStatus("lost", "No hand detected · Raise your hand");
@@ -299,9 +312,10 @@
       if (window.handStatus) handStatus.set("hand");
     },
     handMove(x, y, pinching) {
+      if (drawingPointer !== null) return;
+      const px = x * wrap.clientWidth, py = y * wrap.clientHeight;
       cursor.hidden = false;
-      cursor.style.left = `${x * 100}%`;
-      cursor.style.top = `${y * 100}%`;
+      cursor.style.transform = `translate3d(${px}px, ${py}px, 0) translate(-50%, -50%)`;
       cursor.classList.toggle("is-pinching", pinching);
       setCamStatus("hand", pinching ? "Hand detected · Pinching" : "Hand detected · Open palm");
       if (window.handStatus) handStatus.set("hand");
@@ -310,7 +324,7 @@
       else endStroke();
     },
     handLost() {
-      endStroke();
+      if (drawingPointer === null) endStroke();
       cursor.hidden = true;
       setCamStatus("lost", "No hand detected · Raise your hand");
       if (window.handStatus) handStatus.set("lost");

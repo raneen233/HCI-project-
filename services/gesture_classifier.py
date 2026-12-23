@@ -4,6 +4,7 @@ import random
 from pathlib import Path
 from typing import Sequence
 
+import numpy as np
 from dollarpy import Point, Recognizer, Template
 
 
@@ -17,6 +18,46 @@ FINGER_STROKES = {
     4: (13, 14, 15, 16),
     5: (17, 18, 19, 20),
 }
+
+
+class _CloudMatcher(Recognizer):
+    """DollarPy's 32-point match, batched across templates and alignments."""
+
+    N = 32
+
+    def __init__(self, templates):
+        super().__init__(templates)
+        # DollarPy resamples by inserting points into its input. Work on copies
+        # and normalize each saved hand exactly once, even across camera restarts.
+        self.clouds = np.array([self._cloud(t) for t in templates])
+        self.starts = np.arange(0, self.N, math.isqrt(self.N))
+
+    def _cloud(self, points):
+        return [(p.x, p.y) for p in self._normalize(list(points), self.N)]
+
+    def recognize(self, points):
+        hand = np.asarray(self._cloud(points))
+        # Compute each pairwise distance once. Transposing gives the reverse
+        # direction of the same greedy match, with its own used-point mask.
+        delta = self.clouds[:, None, :, :] - hand[None, :, None, :]
+        distances = np.hypot(delta[..., 0], delta[..., 1])
+        both = np.concatenate((distances, distances.transpose(0, 2, 1)))
+        rows = np.arange(len(both))[:, None]
+        totals = np.zeros((len(both), len(self.starts)))
+        columns = np.arange(len(self.starts))
+        penalty = np.zeros((*totals.shape, self.N))
+        for offset in range(self.N):
+            costs = both[rows, (self.starts + offset) % self.N]
+            costs += penalty  # matched points cannot be reused
+            nearest = costs.argmin(axis=2)
+            indices = (rows, columns, nearest)
+            totals += (1 - offset / self.N) * costs[indices]
+            penalty[indices] = np.inf
+
+        best = totals.reshape(2, len(self.templates), -1).min(axis=(0, 2))
+        winner = best.argmin()
+        score = max(1 - float(best[winner]) / 2, 0.0)
+        return (self.templates[winner].name if score else None), score
 
 
 class GestureClassifier:
@@ -36,7 +77,7 @@ class GestureClassifier:
                 for sample in selected
             )
 
-        self._recognizer = Recognizer(templates)
+        self._recognizer = _CloudMatcher(templates)
 
     @staticmethod
     def _to_points(points: Sequence[Sequence[float]]) -> list[Point]:

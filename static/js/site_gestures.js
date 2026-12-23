@@ -1,24 +1,34 @@
-// Webcam gestures are classified by the local Flask app using the notebook's
-// saved DollarPy templates. The camera feed and landmark data stay local.
+// The local camera sends hand, eye, face and drawing tool updates in one stream.
+// Older servers and browsers can still use /api/gestures/state.
 (function () {
   const status = document.getElementById("gesture-dock-status");
   const pointer = document.getElementById("gesture-pointer");
-  const POLL_INTERVAL_MS = 50;
-  const POSITION_SMOOTHING = 0.65;
+  const HAND_GAP_MS = 150;
+  function cameraUrl(route) {
+    const params = new URLSearchParams();
+    if (!document.querySelector("#face-found, #admin-face-submit")) params.set("identity", "0");
+    if (route !== "start" && window.toolDetect) params.set("tools", "1");
+    return `/api/gestures/${route}${params.size ? "?" + params : ""}`;
+  }
   const labels = {
     pinch: "Detected: Pinch",
     open_palm: "Detected: Open palm",
     giza: "Detected: Giza",
   };
   let enabled = true;
+  let stream = null;
   let pollTimer = null;
   let lastSequence = -1;
   let lastGesture = null;
-  let smoothedPosition = null;
   let hovered = null;
+  let gapTimer = null;
+  let animation = null;
+  let target = null;
+  let position = null;
+  let lastPaint = 0;
 
   function setStatus(message) {
-    status.textContent = message;
+    if (status.textContent !== message) status.textContent = message;
   }
 
   function setHover(target) {
@@ -43,165 +53,183 @@
     return [(x - rect.left) / rect.width, (y - rect.top) / rect.height];
   }
 
-  function setDrawingStatus(gesture) {
-    if (window.drawing?.handState) window.drawing.handState(gesture);
+  function hidePointer(gesture) {
+    clearTimeout(gapTimer);
+    gapTimer = null;
+    cancelAnimationFrame(animation);
+    animation = target = position = null;
+    lastGesture = gesture;
+    pointer.hidden = true;
+    pointer.classList.remove("is-pinching");
+    setHover(null);
+    window.drawing?.handState(gesture);
+  }
+
+  // Interpolate at display refresh rate. Damp small tremors more than fast
+  // movement. Hit testing and drawing always use the same point as the cursor.
+  function paint(now) {
+    animation = null;
+    const { x, y, gesture } = target;
+    const dx = x - position.x, dy = y - position.y;
+    const distance = Math.hypot(dx, dy);
+    const tau = Math.max(12, 42 - distance);
+    const weight = distance < 0.5 ? 1 : 1 - Math.exp(-(now - lastPaint) / tau);
+    lastPaint = now;
+    position.x += dx * weight;
+    position.y += dy * weight;
+    const point = drawingPosition(position.x, position.y);
+    const control = targetAt(position.x, position.y);
+    pointer.hidden = false;
+    pointer.style.transform = `translate3d(${position.x}px, ${position.y}px, 0) translate(-50%, -50%)`;
+    pointer.classList.toggle("is-pinching", gesture === "pinch");
+    setHover(control);
+
+    if (point && gesture) {
+      window.drawing?.handMove(point[0], point[1], gesture === "pinch");
+    } else {
+      window.drawing?.handState(gesture);
+    }
+    if (gesture === "pinch" && lastGesture !== "pinch" && !point && control) {
+      const disabled = control.matches(":disabled, [aria-disabled='true']")
+        || control.querySelector(":disabled");
+      if (!disabled) control.click();
+    }
+    if (gesture) lastGesture = gesture;
+    if (weight < 1) animation = requestAnimationFrame(paint);
   }
 
   function processState(state) {
     if (!enabled) return;
+    window.gaze?.update(state.gaze);
+    window.face?.update(state.face);
+    window.toolDetect?.update(state.tool);
     if (!state.running) {
-      showStopped(
-        state.error
-          ? `Gesture recognition unavailable: ${state.error}`
-          : "Gesture recognition stopped"
-      );
+      showStopped(state.error
+        ? `Gesture recognition unavailable: ${state.error}`
+        : "Gesture recognition stopped");
       return;
     }
-
-    if (state.sequence === lastSequence) return;
-    lastSequence = state.sequence;
-
-    if (!state.hand_detected || !state.gesture) {
-      pointer.hidden = true;
-      pointer.classList.remove("is-pinching");
-      setHover(null);
-      smoothedPosition = null;
-      setDrawingStatus(state.hand_detected ? null : "lost");
-      lastGesture = null;
-      setStatus(state.hand_detected ? "Hand detected · hold a gesture steady" : "Show your hand");
-      return;
-    }
-
-    if (window.toolDetect?.isHolding()) {     // a pen/pencil/eraser is held up: only switch tools
-      pointer.hidden = true;
-      pointer.classList.remove("is-pinching");
-      setHover(null);
-      smoothedPosition = null;
-      setDrawingStatus("holding");
-      lastGesture = "pinch";                  // so putting it down doesn't count as a click
+    if (window.toolDetect?.isHolding()) {
+      // Cancel queued pointer movement so gripping a tool can't draw or pause.
+      hidePointer("holding");
+      lastGesture = "pinch";  // Releasing the tool must not click a button.
       setStatus("Tool in hand · put it down to draw");
       return;
     }
+    if (state.sequence === lastSequence) return;
+    lastSequence = state.sequence;
 
-    const clientX = state.x * window.innerWidth;
-    const clientY = state.y * window.innerHeight;
-    if (smoothedPosition) {
-      smoothedPosition = [
-        smoothedPosition[0] + (clientX - smoothedPosition[0]) * POSITION_SMOOTHING,
-        smoothedPosition[1] + (clientY - smoothedPosition[1]) * POSITION_SMOOTHING,
-      ];
-    } else {
-      smoothedPosition = [clientX, clientY];
-    }
-    const [pointerX, pointerY] = smoothedPosition;
-    const position = drawingPosition(pointerX, pointerY);
-    const target = targetAt(pointerX, pointerY);
     const gesture = state.gesture;
-
-    setStatus(labels[gesture] || "Gesture detected");
-    if (window.handStatus) window.handStatus.set("hand");
-
-    if (gesture === "giza") {
-      pointer.hidden = true;
-      pointer.classList.remove("is-pinching");
-      setHover(null);
-      setDrawingStatus("giza");
-      if (document.getElementById("pause-dialog") && !document.getElementById("pause-dialog").open) {
-        window.game?.pause();
+    const tracked = state.hand_detected && Number.isFinite(state.x) && Number.isFinite(state.y);
+    if (!tracked || (!gesture && lastGesture === "pinch")) {
+      // Freeze briefly across a dropped sample. Never extrapolate a stroke,
+      // re-click a button or keep drawing indefinitely on a missing hand.
+      cancelAnimationFrame(animation);
+      animation = null;
+      if (gapTimer === null && lastGesture !== "lost") {
+        gapTimer = setTimeout(() => {
+          hidePointer("lost");
+          window.handStatus?.set("lost");
+          setStatus("Show your hand");
+        }, HAND_GAP_MS);
       }
-      lastGesture = gesture;
       return;
     }
 
-    pointer.hidden = false;
-    pointer.style.left = `${pointerX}px`;
-    pointer.style.top = `${pointerY}px`;
-    pointer.classList.toggle("is-pinching", gesture === "pinch");
-    setHover(target);
-
-    if (position) {
-      window.drawing?.handMove(position[0], position[1], gesture === "pinch");
-    } else {
-      setDrawingStatus(gesture);
+    if (lastGesture === "lost") lastGesture = null;
+    const x = state.x * innerWidth, y = state.y * innerHeight;
+    if (gapTimer !== null && position && Math.hypot(x - position.x, y - position.y) > 0.12 * innerWidth) {
+      // Reacquiring a distant hand must not connect two unrelated strokes.
+      window.drawing?.handLost();
+      position = null;
     }
-
-    if (gesture === "open_palm") {
-      const pauseDialog = document.getElementById("pause-dialog");
-      if (pauseDialog?.open) window.game?.resume();
-    } else if (gesture === "pinch" && lastGesture !== "pinch" && !position && target) {
-      const disabled = target.matches(":disabled, [aria-disabled='true']")
-        || target.querySelector(":disabled");
-      if (!disabled) target.click();
+    clearTimeout(gapTimer);
+    gapTimer = null;
+    setStatus(labels[gesture] || "Hand detected · hold a gesture steady");
+    window.handStatus?.set("hand");
+    const pauseDialog = document.getElementById("pause-dialog");
+    if (gesture === "giza") {
+      hidePointer("giza");
+      if (pauseDialog && !pauseDialog.open) window.game?.pause();
+      return;
     }
-
-    lastGesture = gesture;
+    // A palm already held when gaze pauses the game must not instantly
+    // cancel the pause. A deliberate new open palm still resumes as usual.
+    if (gesture === "open_palm" && pauseDialog?.open
+        && (lastGesture !== "open_palm" || !window.gaze?.isAway())) {
+      window.game?.resume();
+    }
+    target = { x, y, gesture };
+    if (!position) position = { x, y };
+    if (animation === null) animation = requestAnimationFrame(paint);
   }
 
-  function stopPolling() {
-    if (pollTimer !== null) window.clearTimeout(pollTimer);
-    pollTimer = null;
-  }
-
-  function showStopped(message) {
+  function disconnect() {
     enabled = false;
-    stopPolling();
-    pointer.hidden = true;
-    pointer.classList.remove("is-pinching");
-    setHover(null);
+    stream?.close();
+    stream = null;
+    clearTimeout(pollTimer);
+    hidePointer("lost");
     document.querySelectorAll(".cam-feed").forEach((image) => {
       image.removeAttribute("src");
       image.hidden = true;
     });
-    smoothedPosition = null;
-    window.drawing?.handLost();
-    if (window.handStatus) window.handStatus.set("mouse");
+  }
+
+  function showStopped(message) {
+    disconnect();
+    window.handStatus?.set("mouse");
     setStatus(message);
   }
 
   async function pollState() {
     if (!enabled) return;
     try {
-      const response = await fetch(`/api/gestures/state${window.toolDetect ? "?tools=1" : ""}`, { cache: "no-store" });
+      const response = await fetch(cameraUrl("state"), { cache: "no-store" });
       if (!response.ok) throw new Error("Could not read gesture state.");
-      const state = await response.json();
-      window.gaze?.update(state.gaze);   // eye tracking rides along with the hand state
-      window.face?.update(state.face);   // so do Face ID and the facial expression
-      window.toolDetect?.update(state.tool);   // and the pen/pencil/eraser (drawing page only)
-      processState(state);
+      processState(await response.json());
     } catch (error) {
-      setStatus(`Gesture control error: ${error.message}`);
-      stopPolling();
+      showStopped(`Gesture control error: ${error.message}`);
       return;
     }
-    if (enabled) pollTimer = window.setTimeout(pollState, POLL_INTERVAL_MS);
+    if (enabled) pollTimer = setTimeout(pollState, 33);
+  }
+
+  function listen() {
+    if (!window.EventSource) return pollState();
+    stream = new EventSource(cameraUrl("events"));
+    stream.onmessage = (event) => processState(JSON.parse(event.data));
+    stream.onerror = () => {
+      stream?.close();
+      stream = null;
+      pollState();
+    };
   }
 
   async function start() {
+    enabled = true;
     setStatus("Starting camera and gesture recognizer…");
     try {
-      const response = await fetch("/api/gestures/start", { method: "POST" });
+      const response = await fetch(cameraUrl("start"), { method: "POST" });
       const result = await response.json();
+      if (!enabled) return;
       if (!response.ok) throw new Error(result.error || "Could not start gesture control.");
-      connect();
+      lastSequence = -1;
+      lastGesture = null;
+      const url = `/api/gestures/video?started=${Date.now()}`;
+      document.querySelectorAll(".cam-feed").forEach((image) => {
+        image.src = url;
+        image.hidden = false;
+      });
+      setStatus("Show your hand");
+      listen();
     } catch (error) {
       showStopped(`Gesture recognition unavailable: ${error.message}`);
     }
   }
 
-  function connect() {
-    enabled = true;
-    lastSequence = -1;
-    lastGesture = null;
-    smoothedPosition = null;
-    const drawingFeedUrl = `/api/gestures/video?started=${Date.now()}`;
-    document.querySelectorAll(".cam-feed").forEach((image) => {
-      image.src = drawingFeedUrl;
-      image.hidden = false;
-    });
-    setStatus("Show your hand");
-    stopPolling();
-    pollState();
-  }
-
-  start();
+  window.addEventListener("pagehide", disconnect);
+  window.addEventListener("pageshow", (event) => { if (event.persisted) start(); });
+  // The drawing page registers toolDetect after this script loads.
+  document.addEventListener("DOMContentLoaded", start, { once: true });
 })();

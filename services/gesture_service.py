@@ -1,3 +1,4 @@
+import atexit
 import logging
 import threading
 import time
@@ -18,7 +19,7 @@ DATASET_PATH = Path(__file__).resolve().parent.parent / "gesture_dataset.json"
 CLIENT_TIMEOUT_SECONDS = 5
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
-PREDICTION_INTERVAL_FRAMES = 3
+HAND_GAP_SECONDS = 0.15
 SMOOTHING_WINDOW = 5
 MIN_AGREEMENT = 3
 
@@ -46,7 +47,7 @@ class GestureService:
             "sequence": 0,
         }
 
-    def start(self):
+    def start(self, *, identify=True):
         with self._lifecycle_lock:
             if self._classifier is None:
                 self._classifier = GestureClassifier(self._dataset_path)
@@ -54,7 +55,7 @@ class GestureService:
             thread = self._thread
             if thread and thread.is_alive():
                 if not self._stop_event.is_set():
-                    return self.snapshot()
+                    return self.snapshot(identify=identify)
                 thread.join(timeout=2)
                 if thread.is_alive():
                     raise RuntimeError("The camera is still shutting down. Try again shortly.")
@@ -80,7 +81,7 @@ class GestureService:
                 daemon=True,
             )
             self._thread.start()
-            return self.snapshot()
+            return self.snapshot(identify=identify)
 
     def stop(self):
         with self._lock:
@@ -90,15 +91,37 @@ class GestureService:
             self._lock.notify_all()
             return dict(self._state)
 
-    def snapshot(self):
+    def close(self):
+        self.stop()
+        if self._thread:
+            self._thread.join(timeout=3)
+
+    def snapshot(self, *, identify=True):
         with self._lock:
             if self._state["running"]:
                 self._last_client_at = time.monotonic()
             state = dict(self._state)
         state["gaze"] = gaze_service.snapshot()   # eyes travel with the hand state
-        state["face"] = face_service.snapshot()   # who + mood travel with it too
+        state["face"] = face_service.snapshot(identify=identify)
         state["tool"] = tool_service.snapshot()   # and the pen/pencil/eraser being held up
         return state
+
+    def state_stream(self, *, identify=True):
+        """One snapshot per new hand frame. Slow clients skip straight to the latest."""
+        last_sequence = -1
+        while True:
+            with self._lock:
+                # Wake periodically during camera startup or stalls, so Flask can
+                # detect disconnected clients even with no new frames.
+                self._lock.wait_for(
+                    lambda: self._state["sequence"] != last_sequence or not self._state["running"],
+                    timeout=0.5,
+                )
+            state = self.snapshot(identify=identify)
+            yield state
+            if not state["running"]:
+                return
+            last_sequence = state["sequence"]
 
     def video_stream(self):
         last_sequence = -1
@@ -151,7 +174,9 @@ class GestureService:
             drawing = mp.solutions.drawing_utils
             drawing_styles = mp.solutions.drawing_styles
             history = deque(maxlen=SMOOTHING_WINDOW)
-            frame_count = 0
+            last_hand = 0.0
+            landmark_style = drawing_styles.get_default_hand_landmarks_style()
+            connection_style = drawing_styles.get_default_hand_connections_style()
 
             with hands_module.Hands(
                 max_num_hands=1,
@@ -173,52 +198,48 @@ class GestureService:
                         raise RuntimeError("The camera stopped returning frames.")
 
                     frame = cv2.flip(frame, 1)
-                    # Eye tracking shares this camera: hand it the frame (it runs in its own thread).
-                    gaze_service.submit(frame.copy())
-                    # Face ID + facial expression share it too (own thread as well).
-                    face_service.submit(frame.copy())
-                    # So does pen/pencil/eraser detection (only while drawing; it copies if needed).
+                    # Background workers read the newest, unannotated
+                    # frame. Only the optional preview needs a writable copy.
+                    gaze_service.submit(frame)
+                    face_service.submit(frame)
                     tool_service.submit(frame)
                     result = hands.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
                     gesture = score = x = y = None
                     hand_detected = bool(result.multi_hand_landmarks)
+                    now = time.monotonic()
+                    if not hand_detected and now - last_hand > HAND_GAP_SECONDS:
+                        history.clear()
 
                     if hand_detected:
+                        last_hand = now
                         landmarks = result.multi_hand_landmarks[0]
-                        with self._lock:
-                            show_preview = self._video_clients > 0
-                        if show_preview:
-                            drawing.draw_landmarks(
-                                frame,
-                                landmarks,
-                                hands_module.HAND_CONNECTIONS,
-                                drawing_styles.get_default_hand_landmarks_style(),
-                                drawing_styles.get_default_hand_connections_style(),
-                            )
-                        frame_count += 1
                         palm = landmarks.landmark[9]
                         x, y = palm.x, palm.y
-
-                        if frame_count % PREDICTION_INTERVAL_FRAMES == 0 or not history:
-                            handedness = result.multi_handedness[0].classification[0].label
+                        handedness = result.multi_handedness[0].classification[0].label
+                        try:
                             prediction, score = self._classifier.recognize(
                                 [[point.x, point.y] for point in landmarks.landmark],
                                 handedness,
                             )
-                            history.append(prediction)
-
-                        if history:
-                            label, votes = Counter(history).most_common(1)[0]
-                            if votes >= MIN_AGREEMENT:
-                                gesture = label
-                    else:
-                        history.clear()
+                        except (ValueError, ZeroDivisionError):
+                            # A degenerate hand must not stop the entire camera.
+                            prediction = None
+                        history.append(prediction)
+                        label, votes = Counter(history).most_common(1)[0]
+                        if votes >= MIN_AGREEMENT:
+                            gesture = label
 
                     with self._lock:
                         show_preview = self._video_clients > 0
 
                     jpeg_frame = None
                     if show_preview:
+                        frame = frame.copy()
+                        if hand_detected:
+                            drawing.draw_landmarks(
+                                frame, landmarks, hands_module.HAND_CONNECTIONS,
+                                landmark_style, connection_style,
+                            )
                         tool = tool_service.snapshot()
                         if tool["box"]:
                             height, width = frame.shape[:2]
@@ -286,3 +307,10 @@ class GestureService:
 
 
 gesture_service = GestureService()
+
+
+# Exit handlers run in reverse order. Stop the camera before waiting for the
+# native trackers so no in-flight inference is torn down mid-frame.
+atexit.register(face_service.close)
+atexit.register(gaze_service.close)
+atexit.register(gesture_service.close)

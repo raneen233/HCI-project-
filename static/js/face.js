@@ -1,5 +1,5 @@
 // Face layer (Lab 6 + Lab 7): who is looking at the camera, and how they feel.
-// site_gestures.js polls /api/gestures/state ~20x a second; the "face" part of it comes
+// site_gestures.js receives the camera state; the "face" part of it comes
 // here. We show the mood in a small chip and tell emotion_adapt.js / face_login.js.
 //
 // Keys:  Shift+M = pretend the mood changed (testing without a camera: cycles the 4 moods)
@@ -11,6 +11,7 @@
 
   let raw = null;
   let mood = null;
+  let lastFaceAt = 0;
   let moodSince = performance.now();
   let simulated = null;      // mood forced by tests / Shift+M
   const listeners = {};
@@ -21,9 +22,9 @@
   chip.setAttribute("role", "status");
   document.body.appendChild(chip);
   function setChip(kind, text, title) {
-    chip.dataset.state = kind;
-    chip.textContent = text;
-    chip.title = title || "";
+    if (chip.dataset.state !== kind) chip.dataset.state = kind;
+    if (chip.textContent !== text) chip.textContent = text;
+    if (chip.title !== (title || "")) chip.title = title || "";
   }
   setChip("off", "Face starting...");
 
@@ -44,10 +45,14 @@
       setMood(null);
       return;
     }
+    if (f.face) lastFaceAt = performance.now();
     if (!f.running || !f.ready) {
       setChip("off", f.error ? "Face off" : "Face loading...", f.error || "The first start downloads a small model.");
       setMood(null);
     } else if (!f.face) {
+      // Keep the display through one missed identity check. Raw Face ID was
+      // already updated above, and no emotion actions fire during the gap.
+      if (mood && performance.now() - lastFaceAt < 1200) return;
       setChip("lost", "No face seen");
       setMood(null);
     } else if (!f.mood) {

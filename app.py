@@ -289,15 +289,30 @@ def dev_simulate():
 @app.route("/api/gestures/start", methods=["POST"])
 def start_gesture_control():
     try:
-        return jsonify(gesture_service.start())
+        return jsonify(gesture_service.start(identify=request.args.get("identity") != "0"))
     except (FileNotFoundError, ImportError, RuntimeError, ValueError) as exc:
         return jsonify({"running": False, "error": str(exc)}), 503
 
 @app.route("/api/gestures/state")
 def gesture_control_state():
-    if request.args.get("tools"):      # the drawing page also wants pen/pencil/eraser detection
+    if request.args.get("tools") == "1":
         tool_service.want()
-    return jsonify(gesture_service.snapshot())
+    return jsonify(gesture_service.snapshot(identify=request.args.get("identity") != "0"))
+
+@app.route("/api/gestures/events")
+def gesture_events():
+    identify = request.args.get("identity") != "0"
+    tools = request.args.get("tools") == "1"
+
+    def events():
+        for state in gesture_service.state_stream(identify=identify):
+            # A single drawing stream can outlast the tool detector's idle timeout.
+            if tools:
+                tool_service.want()
+            yield f"data: {json.dumps(state)}\n\n"
+
+    return Response(events(), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 @app.route("/api/gestures/stop", methods=["POST"])
 def stop_gesture_control():

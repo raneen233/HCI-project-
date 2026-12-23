@@ -6,7 +6,7 @@
   border-radius: 50%; pointer-events: none;
   background: radial-gradient(circle, rgba(239, 89, 101, .45) 0%, rgba(239, 89, 101, .15) 55%, transparent 70%);
   border: 2px solid rgba(239, 89, 101, .7);
-  transition: left .08s linear, top .08s linear;
+  left: 0; top: 0; transition: transform .08s linear;
 }
 
 /* small status chip, bottom centre; click it to (re)calibrate */

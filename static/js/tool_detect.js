@@ -1,5 +1,5 @@
 // Tool detection: hold up a pen, pencil or eraser and the drawing tool changes.
-// site_gestures.js polls /api/gestures/state; the "tool" part of it (from
+// site_gestures.js streams or polls camera state. The "tool" part (from
 // services/tool_service.py) comes here, like gaze.js and face.js.
 (function () {
   if (!window.drawing) return;

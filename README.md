@@ -44,8 +44,9 @@ The model was trained on webcam clips of these three objects:
 
 It shares the webcam with hand tracking: `services/gesture_service.py` hands frames to
 `services/tool_service.py`, which runs in its own thread and only while a drawing page is
-open. The result is sent to the browser inside `/api/gestures/state` and handled by
-`static/js/tool_detect.js`. Tools can still be picked by hand.
+open. The drawing page requests `tools=1` on the `/api/gestures/events` stream
+or the `/api/gestures/state` polling fallback. `static/js/tool_detect.js` handles
+the result. Tools can still be picked by hand.
 While an object is held up, hand gestures are ignored, because gripping a pen looks like a
 Pinch or a Giza. Put it down to draw.
 
@@ -76,7 +77,9 @@ uses the converted copy in `models/tool_detector/`, so convert a retrained model
 Gaze tracking uses [GazeTracking](https://github.com/antoinelame/GazeTracking) (MIT licence).
 It shares the webcam with hand tracking: `services/gesture_service.py` hands every
 frame to `services/gaze_service.py`, which runs in its own thread so the hand pointer
-stays smooth. The eye position is sent to the browser inside `/api/gestures/state`.
+stays smooth. The browser receives hand, gaze and face updates together through
+`/api/gestures/events` (Server-Sent Events). It falls back to polling
+`/api/gestures/state` if streaming is unavailable.
 
 **Setup (once per laptop):** clone GazeTracking next to this project and install it
 into this project's `.venv`:
@@ -109,3 +112,22 @@ pip install -e ..\GazeTracking
 3. Under 10 s left and you haven't looked at the timer → the timer grows and says "hurry!".
 4. Guessing: staring at the drawing but never at the answers → the answers pulse.
 5. The word card / answer you're looking at gets a soft highlight, so a pinch confirms it.
+
+## Tracking and performance
+
+- Hand matching uses the saved DollarPy templates. NumPy evaluates the same
+  greedy matches in batches. A three-of-five vote confirms the gesture while
+  the pointer moves at the display refresh rate. A brief loss freezes the
+  pointer for up to 150 ms before ending the stroke.
+- Gaze direction changes after a sustained shift. Short blinks leave the
+  indicator in place. Heatmap samples still run at 10 Hz.
+- A mood takes two matching readings to appear and three of the last four
+  to switch. Face ID still requires three consecutive matches. Outside sign-in,
+  the browser requests `identity=0` to skip expensive face comparisons.
+  Enrollment still captures full face encodings.
+
+Run `python -m unittest discover -s tests -p "test_tracking.py"` in the project's
+environment for camera-independent tracking tests. To check the tracking on your laptop,
+try a slow line, a fast circle, a held pinch over a button, and a short blink.
+Confirm that one pinch activates the button once and that looking away for
+more than 2.5 seconds while drawing still pauses the game.

@@ -1,5 +1,5 @@
 // Gaze layer (Phase IV).
-// site_gestures.js polls /api/gestures/state ~20x a second; the "gaze" part of it comes
+// site_gestures.js receives the camera state; the "gaze" part of it comes
 // here. We turn the eye ratios from GazeTracking into a point on the screen (using the
 // player's calibration), find which page area ("zone") it's in, record it for the
 // heatmap, and tell gaze_adapt.js so the interface can react.
@@ -8,12 +8,16 @@
 (function () {
   const cfgEl = document.getElementById("gaze-config");
   const cfg = cfgEl ? JSON.parse(cfgEl.textContent) : {};
-  const SMOOTH = 0.3;        // extra on-screen smoothing (lower = steadier)
+  const SMOOTH = 0.45;        // extra on-screen smoothing (lower = steadier)
   const SAMPLE_MS = 100;     // one heatmap sample every 100 ms
   const SEND_MS = 3000;      // upload samples every 3 s
   const AWAY_MS = 2500;      // eyes missing this long = "looked away"
   const FRESH_MS = 600;      // a reading older than this doesn't count
 
+  const GAP_MS = 400;       // keep the display steady through a short blink
+  const DIRECTION_MS = 250;
+  let lastReading = null;
+  let shown = "", candidate = "", candidateSince = 0;
   let mapping = cfg.mapping;
   let raw = null;            // last state from the server
   let point = null;          // smoothed [x, y], 0-1 of the window
@@ -42,8 +46,8 @@
   chip.href = `/gaze/calibrate?player=${encodeURIComponent(cfg.player || "guest")}&next=${encodeURIComponent(location.pathname)}`;
   document.body.appendChild(chip);
   function setChip(kind, text) {
-    chip.dataset.state = kind;
-    chip.textContent = text;
+    if (chip.dataset.state !== kind) chip.dataset.state = kind;
+    if (chip.textContent !== text) chip.textContent = text;
   }
   setChip("off", "Eye tracking starting...");
 
@@ -81,6 +85,23 @@
     return horiz || vert || "center";
   }
 
+  // Require a sustained change before relabelling. Give the current
+  // direction a small margin near each boundary (the heatmap stays continuous).
+  function stableDirection(now) {
+    const [x, y] = point;
+    const margin = (name) => shown.includes(name) ? 0.04 : 0;
+    const next = direction([
+      x - margin("left") + margin("right"),
+      y - margin("up") + margin("down"),
+    ]);
+    if (next !== candidate) {
+      candidate = next;
+      candidateSince = now;
+    }
+    if (!shown || now - candidateSince >= DIRECTION_MS) shown = candidate;
+    return shown;
+  }
+
   // ---------- eyes found / lost ----------
   function faceSeen() {
     lastFaceAt = performance.now();
@@ -92,12 +113,13 @@
 
   // ---------- a new point on screen ----------
   function setPoint(target) {
-    point = point ? [point[0] + (target[0] - point[0]) * SMOOTH, point[1] + (target[1] - point[1]) * SMOOTH] : target;
+    point = point && performance.now() - pointAt <= FRESH_MS
+      ? [point[0] + (target[0] - point[0]) * SMOOTH, point[1] + (target[1] - point[1]) * SMOOTH]
+      : target;
     pointAt = performance.now();
     if (showDot) {
       dot.hidden = false;
-      dot.style.left = `${point[0] * 100}vw`;
-      dot.style.top = `${point[1] * 100}vh`;
+      dot.style.transform = `translate3d(${point[0] * 100}vw, ${point[1] * 100}vh, 0)`;
     }
   }
 
@@ -105,28 +127,34 @@
   function update(g) {
     raw = g || null;
     if (mouseMode || simulated) return;
-    if (!g || !g.available) {
-      setChip("off", g?.error ? "Eye tracking off" : "Eye tracking starting...");
-      chip.title = g?.error || "";
+    const now = performance.now();
+    if (!g?.available || !g.running) {
+      const off = !g?.available;
+      const message = off ? (g?.error ? "Eye tracking off" : "Eye tracking starting...") : "Camera off";
+      const title = off ? (g?.error || "") : "The webcam isn't running, so eye tracking can't see you.";
+      setChip("off", message);
+      if (chip.title !== title) chip.title = title;
+      dot.hidden = true;
+      lastFaceAt = now;
+      lastReading = null;
       return;
     }
-    if (!g.running) {
-      // The camera loop isn't sending frames (camera off or hand tracking failed):
-      // that's not the player looking away, so don't pause or nag.
-      setChip("off", "Camera off");
-      chip.title = "The webcam isn't running, so eye tracking can't see you.";
-      lastFaceAt = performance.now();
-      return;
-    }
-    if (g.face && g.h != null && g.v != null) {
+    if (chip.title) chip.title = "";
+    if (g.face && !g.blinking && g.h != null && g.v != null) {
+      // A gaze sample can ride on multiple hand frames. Filter it only once.
+      if (g.updated && g.updated === lastReading) return;
+      lastReading = g.updated;
       faceSeen();
-      if (!g.blinking) setPoint(toScreen(g.h, g.v));
-      const label = g.blinking ? "Blinking" : `Looking ${direction(point)}`;
+      setPoint(toScreen(g.h, g.v));
+      const label = `Looking ${stableDirection(now)}`;
       setChip(cfg.calibrated ? "on" : "warn", cfg.calibrated ? label : `${label} · Calibrate`);
     } else {
       faceMissing();
+      if (point && now - pointAt < GAP_MS) return;
       dot.hidden = true;
-      setChip("lost", away ? "Look at the screen" : "Looking for your eyes...");
+      shown = candidate = "";
+      if (g.blinking && !away) setChip(cfg.calibrated ? "on" : "warn", "Blinking");
+      else setChip("lost", away ? "Look at the screen" : "Looking for your eyes...");
     }
   }
 
@@ -136,6 +164,8 @@
     const dt = Math.min((now - lastTick) / 1000, 0.3);
     lastTick = now;
     if (!point || now - pointAt > FRESH_MS) {
+      if (item.el) emit("item-leave", { el: item.el });
+      dot.hidden = true;
       run = { zone: null, since: now };
       item = { el: null, since: now };
       if (mouseMode || simulated || (raw?.available && raw?.running)) faceMissing();

@@ -22,8 +22,10 @@ import logging
 import os
 import threading
 import time
-from collections import Counter, deque
+from collections import deque
 from pathlib import Path
+
+from services.frame_worker import FrameWorker
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +34,8 @@ FACES_FILE = DATA / "faces.json"
 
 MATCH_DISTANCE = 0.5       # face_recognition: smaller = stricter (0.6 is the library default)
 IDENTITY_VOTES = 3         # the last N identity checks must agree before we trust a name
-EMOTION_VOTES = 3          # same idea for the mood: avoids flicker
+EMOTION_WINDOW = 4         # a change needs three matching readings in this window
+MOOD_TIMEOUT = 2.5         # tolerate a missed analysis, never retain an old mood indefinitely
 EMOTION_EVERY = 0.8        # seconds between mood readings
 IDENTITY_EVERY = 1.0       # seconds between "who is this?" checks
 FACE_TIMEOUT = 2.0         # no reading for this long = no face
@@ -67,11 +70,19 @@ class RealBackend:
             self.emotion_error = None
         self.cv2, self.fr = cv2, face_recognition
 
-    def encodings(self, frame):
-        """Face encodings (128 numbers each) of every face in a BGR frame."""
+    def _locate(self, frame):
         small = self.cv2.resize(frame, (0, 0), fx=SMALL, fy=SMALL)
         rgb = self.cv2.cvtColor(small, self.cv2.COLOR_BGR2RGB)
         boxes = self.fr.face_locations(rgb, model="hog")
+        return rgb, boxes
+
+    def has_face(self, frame):
+        # Detect presence without calculating a 128-number descriptor per face.
+        _, boxes = self._locate(frame)
+        return bool(boxes)
+
+    def encodings(self, frame):
+        rgb, boxes = self._locate(frame)
         return self.fr.face_encodings(rgb, boxes)
 
     def distances(self, known, encoding):
@@ -97,11 +108,12 @@ class FaceService:
         self._factory = backend_factory
         self._file = Path(faces_file)
         self._lock = threading.Lock()
-        self._frame = None
-        self._thread = None
+        self._worker = FrameWorker("face-tracker", self._loop)
         self._known = self._load()                 # {"Farah": [[128 numbers], ...], ...}
         self._ids = deque(maxlen=IDENTITY_VOTES)
-        self._moods = deque(maxlen=EMOTION_VOTES)
+        self._moods = deque(maxlen=EMOTION_WINDOW)
+        self._last_mood_at = 0.0
+        self._identify_until = 0.0
         self._enroll = None                        # {"player", "done", "total", "last"} while enrolling
         self._enroll_result = None
         self._state = {
@@ -134,11 +146,10 @@ class FaceService:
 
     # ---- called by gesture_service for every camera frame ----
     def submit(self, frame):
-        with self._lock:
-            self._frame = frame                    # only the newest frame is kept
-        if self._thread is None:
-            self._thread = threading.Thread(target=self._loop, name="face-tracker", daemon=True)
-            self._thread.start()
+        self._worker.submit(frame)
+
+    def close(self):
+        self._worker.close()
 
     # ---- enrollment: take a few photos of one player ----
     def start_enroll(self, player):
@@ -166,24 +177,24 @@ class FaceService:
             )
 
         last_mood = last_id = 0.0
-        while True:
+        for frame in self._worker.frames():
             with self._lock:
-                frame, self._frame = self._frame, None
                 enrolling = self._enroll
-            if frame is None:
-                time.sleep(0.02)
-                continue
             now = time.monotonic()
             try:
                 if enrolling:
                     self._enroll_step(backend, frame, now)
                     continue
-                if now - last_mood >= EMOTION_EVERY:
-                    last_mood = now
-                    self._mood_step(backend, frame)
-                elif now - last_id >= IDENTITY_EVERY:
+                # Run the most overdue check first. On a slower laptop an
+                # emotion call can take its whole interval and starve Face ID.
+                id_due = last_id + IDENTITY_EVERY
+                mood_due = last_mood + EMOTION_EVERY
+                if now >= id_due and id_due <= mood_due:
                     last_id = now
                     self._identity_step(backend, frame)
+                elif now >= mood_due:
+                    last_mood = now
+                    self._mood_step(backend, frame)
                 else:
                     time.sleep(0.03)
             except Exception as exc:               # a bad frame must never kill the thread
@@ -194,16 +205,30 @@ class FaceService:
             return
         emotion, found = backend.emotion(frame)
         with self._lock:
-            if not found:
+            now = time.monotonic()
+            if now - self._last_mood_at > MOOD_TIMEOUT:
                 self._moods.clear()
                 self._state["mood"] = None
+            if not found:
                 return
-            self._moods.append(MOODS.get(emotion, "neutral"))
-            mood, votes = Counter(self._moods).most_common(1)[0]
-            self._state["mood"] = mood if votes >= min(2, len(self._moods)) else self._state["mood"]
+            self._last_mood_at = now
+            mood = MOODS.get(emotion, "neutral")
+            self._moods.append(mood)
+            # Establish the first mood quickly. Require stronger agreement to
+            # switch, so alternating model predictions don't flip the interface.
+            required = 3 if self._state["mood"] else 2
+            if self._moods.count(mood) >= required:
+                self._state["mood"] = mood
 
     def _identity_step(self, backend, frame):
-        encodings = backend.encodings(frame)
+        with self._lock:
+            identify = bool(self._known) and time.monotonic() < self._identify_until
+        if not identify and hasattr(backend, "has_face"):
+            detected = backend.has_face(frame)
+            encodings = []
+        else:
+            encodings = backend.encodings(frame)
+            detected = bool(encodings)
         name = None
         if encodings:
             best = (MATCH_DISTANCE, None)
@@ -215,16 +240,16 @@ class FaceService:
                     best = (d, player)
             name = best[1]
         with self._lock:
+            if time.time() - self._state["updated"] > FACE_TIMEOUT:
+                self._ids.clear()
             self._ids.append(name)
             stable = (len(self._ids) == IDENTITY_VOTES and len(set(self._ids)) == 1)
             self._state.update(
-                face=bool(encodings),
+                face=detected,
                 identity=name if stable else None,
             )
-            if encodings:
+            if detected:
                 self._state["updated"] = time.time()
-            else:
-                self._state["mood"] = None
 
     def _enroll_step(self, backend, frame, now):
         with self._lock:
@@ -247,9 +272,17 @@ class FaceService:
                 self._ids.clear()
 
     # ---- read by /api/gestures/state ----
-    def snapshot(self):
+    def snapshot(self, *, identify=True):
         with self._lock:
+            # Gameplay needs presence and emotion only. A sign-in tab (or a
+            # legacy API client) keeps matching active even with other tabs open.
+            if identify:
+                self._identify_until = time.monotonic() + FACE_TIMEOUT
             state = dict(self._state)
+            if not identify:
+                state["identity"] = None
+            if not state["face"] or time.monotonic() - self._last_mood_at > MOOD_TIMEOUT:
+                state["mood"] = None
             state["enrolled"] = sorted(self._known)
             enroll = self._enroll
             state["enrolling"] = ({"player": enroll["player"], "done": enroll["done"], "total": enroll["total"]}
@@ -257,7 +290,7 @@ class FaceService:
             state["enroll_result"] = self._enroll_result
         if time.time() - state["updated"] > FACE_TIMEOUT:
             state.update(face=False, mood=None, identity=None)
-        state["running"] = self._thread is not None and self._thread.is_alive()
+        state["running"] = self._worker.running()
         return state
 
 
