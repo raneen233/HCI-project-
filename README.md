@@ -48,7 +48,9 @@ open. The drawing page requests `tools=1` on the `/api/gestures/events` stream
 or the `/api/gestures/state` polling fallback. `static/js/tool_detect.js` handles
 the result. Tools can still be picked by hand.
 While an object is held up, hand gestures are ignored, because gripping a pen looks like a
-Pinch or a Giza. Put it down to draw.
+Pinch or a Giza. The object itself draws instead (`services/tool_actions.py`): tilted draws
+at its tip, upright only moves. DollarPy recognizes movements of the upright tool: wave side
+to side = undo, wave up and down = finish (asks first), circle = clear (asks first).
 
 It needs only `openvino` (in `requirements.txt`), not PyTorch or Ultralytics. Without it the
 game still runs and the camera card says "Tool detection off". The model is in

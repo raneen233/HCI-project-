@@ -20,6 +20,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from services.tool_actions import ToolTracker
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -33,7 +35,7 @@ MODEL_FILE = Path(__file__).resolve().parent.parent / "models" / "tool_detector"
 CLASSES = ("pen", "pencil", "eraser")
 IMAGE_SIZE = 416        # the longest side the model sees
 MIN_CONFIDENCE = 0.2    # low, because ToolStabilizer combines several frames
-MAX_FPS = 10
+MAX_FPS = 15            # drawing with the tool needs smooth positions
 WANTED_SECONDS = 2.0    # keep running this long after a drawing page last asked
 RESULT_TIMEOUT = 1.0    # older results are not shown
 HOLDING_SCORE = 0.6     # evidence that a tool is in the hand, even if one frame misses it
@@ -111,6 +113,8 @@ class ToolService:
         self._frame = None
         self._thread = None
         self._wanted_until = 0.0
+        self._grip = None         # fingertips from hand tracking, to tell which end is the tip
+        self._tracker = ToolTracker()
         self._state = {
             "available": self._factory is not None,
             "error": None if self._factory is not None else IMPORT_ERROR,
@@ -119,6 +123,7 @@ class ToolService:
             "holding": False,     # a tool is in the hand, so its grip is not a hand gesture
             "confidence": None,
             "box": None,          # [x1, y1, x2, y2] as 0-1 fractions of the camera picture
+            "hand": self._tracker.snapshot(),   # drawing and movements, see tool_actions.py
             "updated": 0.0,
         }
 
@@ -126,6 +131,10 @@ class ToolService:
         """A drawing page is open and asking for tools."""
         with self._lock:
             self._wanted_until = time.monotonic() + WANTED_SECONDS
+
+    def set_grip(self, grip):
+        with self._lock:
+            self._grip = grip
 
     # ---- called by gesture_service for every camera frame ----
     def submit(self, frame):
@@ -153,6 +162,7 @@ class ToolService:
         while True:
             with self._lock:
                 frame, self._frame = self._frame, None
+                grip = self._grip
             if frame is None:
                 time.sleep(0.01)
                 continue
@@ -166,6 +176,7 @@ class ToolService:
             except Exception as exc:
                 logger.warning("Tool frame failed: %s", exc)
                 found = {}
+            found = self._tracker.update(found, grip, started)
 
             active = stabilizer.update({name: conf for name, (conf, _) in found.items()})
             seen = max(found, key=lambda name: stabilizer.scores.get(name, 0.0)) if found else None
@@ -176,6 +187,7 @@ class ToolService:
                     holding=max(stabilizer.scores.values(), default=0.0) >= HOLDING_SCORE,
                     confidence=round(found[seen][0], 3) if seen else None,
                     box=found[seen][1] if seen else None,
+                    hand=self._tracker.snapshot(),
                     updated=time.monotonic(),
                 )
 
@@ -189,6 +201,8 @@ class ToolService:
             state = dict(self._state)
         if time.monotonic() - state.pop("updated") > RESULT_TIMEOUT:
             state.update(active=None, seen=None, holding=False, confidence=None, box=None)
+            state["hand"] = {**state["hand"], "tracking": False, "tool": None, "drawing": False,
+                             "step": None, "tip": None, "canvas": None}
         return state
 
 

@@ -53,7 +53,7 @@
     return [(x - rect.left) / rect.width, (y - rect.top) / rect.height];
   }
 
-  function hidePointer(gesture) {
+  function clearPointer(gesture) {
     clearTimeout(gapTimer);
     gapTimer = null;
     cancelAnimationFrame(animation);
@@ -62,6 +62,9 @@
     pointer.hidden = true;
     pointer.classList.remove("is-pinching");
     setHover(null);
+  }
+  function hidePointer(gesture) {
+    clearPointer(gesture);
     window.drawing?.handState(gesture);
   }
 
@@ -109,11 +112,16 @@
         : "Gesture recognition stopped");
       return;
     }
+    if (window.toolDetect?.control()) {       // drawing with the real tool, even if the hand is hidden
+      clearPointer("pinch");                  // putting it down must not click a button
+      setStatus("Using the tool in your hand");
+      return;
+    }
     if (window.toolDetect?.isHolding()) {
       // Cancel queued pointer movement so gripping a tool can't draw or pause.
       hidePointer("holding");
       lastGesture = "pinch";  // Releasing the tool must not click a button.
-      setStatus("Tool in hand · put it down to draw");
+      setStatus("Tool in hand · hold it upright to start");
       return;
     }
     if (state.sequence === lastSequence) return;

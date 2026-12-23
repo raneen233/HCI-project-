@@ -24,7 +24,12 @@
   <p class="guide-title">Gesture Guide</p>
   <div class="guide-item"><span class="guide-emoji">🤌</span><span><strong>Draw</strong>Pinch your thumb and index finger to draw.</span></div>
   <div class="guide-item"><span class="guide-emoji">✋</span><span><strong>Move</strong>Open your palm to move the cursor.</span></div>
-  <div class="guide-item"><span class="guide-emoji">🖊️</span><span><strong>Switch tool</strong>Hold up a pen, pencil or eraser.</span></div>
+  <div class="guide-item"><span class="guide-emoji">🖊️</span><span><strong>Real pen, pencil, eraser</strong>Tilt it to draw. Hold it upright to stop.</span></div>
+  <div class="guide-moves" aria-label="Movements with the upright tool">
+    <span data-move="side_to_side"><b>↔</b>Undo</span>
+    <span data-move="circle"><b>⟳</b>Clear</span>
+    <span data-move="up_down"><b>↕</b>Finish</span>
+  </div>
   <div class="guide-item"><span class="guide-emoji">🤙</span><span><strong>Pause</strong>Make the Giza sign: thumb and pinkie out.</span></div>
 </div>
 {% endmacro %}
@@ -45,6 +50,7 @@
     <div class="canvas-wrap" id="canvas-wrap" data-gaze-zone="canvas" data-gaze-label="Canvas">
       <canvas id="canvas" aria-label="Drawing canvas for the word {{ word }}"></canvas>
       <p class="canvas-hint" id="canvas-hint">{{ i.hand() }}Pinch and move to draw · or click and drag with the mouse</p>
+      <p class="tool-note" id="tool-note" role="status" hidden></p>
       <div class="hand-cursor" id="hand-cursor" hidden><i></i><span class="pinch-pill">{{ si.check() }}Pinch detected</span></div>
       {% if pro %}<div class="cam-overlay">{{ cam_card() }}{{ guide_card() }}</div>{% endif %}
       <div class="times-up" id="times-up" hidden><strong>Time's up!</strong><span>Sending your drawing...</span></div>
