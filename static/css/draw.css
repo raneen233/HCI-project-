@@ -183,3 +183,13 @@
 .cam-overlay .guide-emoji { width: 26px; height: 26px; font-size: 15px; border-radius: 8px; }
 .canvas-wrap.is-drawing .cam-overlay { opacity: .25; }   /* see-through while you draw */
 .mode-pro .canvas-wrap { min-height: 470px; }
+
+/* drawing with the real pen / pencil / eraser */
+.tool-note { position: absolute; left: 50%; bottom: 14px; z-index: 2; transform: translateX(-50%); margin: 0; padding: 9px 18px; border-radius: 99px; background: var(--ink); color: #fff; font-size: 15px; font-weight: 800; white-space: nowrap; pointer-events: none; }
+.tool-note.is-result { background: #2f7d5f; }
+.hand-cursor.is-tool .pinch-pill { display: none; }
+.guide-moves { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 6px; }
+.guide-moves span { padding: 6px 4px; border-radius: 12px; background: var(--accent-tint); font-size: 12px; font-weight: 700; text-align: center; }
+.guide-moves b { display: block; font-size: 20px; line-height: 1; }
+.guide-moves .is-done { background: #2f7d5f; color: #fff; }
+.tool-answer { margin: 10px 0 0; font-weight: 800; text-align: center; }

@@ -306,18 +306,20 @@
         open_palm: "Hand detected · Open palm",
         pinch: "Hand detected · Pinching",
         giza: "Hand detected · Giza",
-        holding: "Tool in hand · Put it down to draw",
+        holding: "Tool in hand · Hold it upright",
       };
       setCamStatus("hand", labels[gesture] || "Hand detected · Hold a gesture steady");
       if (window.handStatus) handStatus.set("hand");
     },
-    handMove(x, y, pinching) {
+    // toolLabel: set when a real pen / pencil / eraser moves the cursor instead of the hand.
+    handMove(x, y, pinching, toolLabel) {
       if (drawingPointer !== null) return;
       const px = x * wrap.clientWidth, py = y * wrap.clientHeight;
       cursor.hidden = false;
       cursor.style.transform = `translate3d(${px}px, ${py}px, 0) translate(-50%, -50%)`;
       cursor.classList.toggle("is-pinching", pinching);
-      setCamStatus("hand", pinching ? "Hand detected · Pinching" : "Hand detected · Open palm");
+      cursor.classList.toggle("is-tool", Boolean(toolLabel));
+      setCamStatus("hand", toolLabel || (pinching ? "Hand detected · Pinching" : "Hand detected · Open palm"));
       if (window.handStatus) handStatus.set("hand");
       if (pinching && !current) startStroke([x, y]);
       else if (pinching) extendStroke([x, y]);
@@ -331,6 +333,8 @@
     },
     setTool,                    // tool_detect.js: a pen, pencil or eraser was held up
     getTool: () => tool,
+    isEmpty: () => !strokes.length && !current,
+    isLocked: () => locked,
     undo,
     addTime: (seconds) => timer.add(seconds),
     clear: () => clearBtn.click(),

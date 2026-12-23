@@ -213,6 +213,8 @@ class GestureService:
                     if hand_detected:
                         last_hand = now
                         landmarks = result.multi_hand_landmarks[0]
+                        thumb, index = landmarks.landmark[4], landmarks.landmark[8]
+                        tool_service.set_grip([(thumb.x + index.x) / 2, (thumb.y + index.y) / 2])
                         palm = landmarks.landmark[9]
                         x, y = palm.x, palm.y
                         handedness = result.multi_handedness[0].classification[0].label
@@ -228,6 +230,9 @@ class GestureService:
                         label, votes = Counter(history).most_common(1)[0]
                         if votes >= MIN_AGREEMENT:
                             gesture = label
+
+                    else:
+                        tool_service.set_grip(None)
 
                     with self._lock:
                         show_preview = self._video_clients > 0
@@ -251,6 +256,10 @@ class GestureService:
                                 (214, 96, 132),
                                 3,
                             )
+                        if tool["hand"]["tip"]:
+                            tip_x, tip_y = tool["hand"]["tip"]
+                            center = (int(tip_x * frame.shape[1]), int(tip_y * frame.shape[0]))
+                            cv2.circle(frame, center, 8, (0, 0, 255), -1 if tool["hand"]["drawing"] else 2)
                         cv2.putText(
                             frame,
                             gesture.replace("_", " ").upper() if gesture else "SHOW YOUR HAND",
